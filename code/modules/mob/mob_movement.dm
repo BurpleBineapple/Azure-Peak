@@ -582,17 +582,27 @@
 
 //* Updates a mob's sneaking status, rendering them invisible or visible in accordance to their status. TODO:Fix people bypassing the sneak fade by turning, and add a proc var to have a timer after resetting visibility.
 /mob/living/update_sneak_invis(reset = FALSE) //Why isn't this in mob/living/living_movements.dm? Why, I'm glad you asked!
-	if(src.is_in_combat() && !reset)
-		return
 	if(!reset && world.time < mob_timers[MT_INVISIBILITY]) // Check if the mob is affected by the invisibility spell
 		rogue_sneaking = TRUE
 		return
 
 	if (stat == DEAD) // we're dead, so be visible if sneaking, and end it there. needed because DeadLife calls this constantly on every dead mob that exists
-		if (rogue_sneaking)
+		// We need to do this madness because lying_alpha is different from sneak_alpha. Check for both.
+		if (rogue_sneaking || (alpha != initial(alpha) && alpha == get_lying_alpha()))
 			animate(src, alpha = initial(alpha), time = 25)
-			spawn(25) regenerate_icons()
 			rogue_sneaking = FALSE
+			spawn(25) finish_sneak_reveal(initial(alpha))
+		return
+
+	// Leaving sneak intent must always restore alpha, even mid-combat, or the mob can stay stuck invisible until combat ends.
+	if(!reset && m_intent != MOVE_INTENT_SNEAK && alpha != initial(alpha)) // prevents funny bugs with getting stuck transparent
+		var/restore_alpha = wallpressed ? 255 : initial(alpha)
+		animate(src, alpha = restore_alpha, time = 10)
+		rogue_sneaking = FALSE
+		spawn(10) finish_sneak_reveal(restore_alpha)
+		return
+
+	if(src.is_in_combat() && !reset)
 		return
 
 	var/turf/T = get_turf(src)
@@ -606,16 +616,6 @@
 	if(mind)
 		used_time = max(used_time - (get_skill_level(/datum/skill/misc/sneaking) * 8), 0)
 		light_threshold += (get_skill_level(/datum/skill/misc/sneaking) / 200)
-
-	if(!reset && m_intent != MOVE_INTENT_SNEAK && alpha != initial(alpha)) // prevents funny bugs with getting stuck transparent
-		if(!wallpressed)
-			animate(src, alpha = initial(alpha), time = 10)
-			spawn(10) regenerate_icons()
-		else
-			animate(src, alpha = 255, time = 10)
-
-		rogue_sneaking = FALSE
-		return
 
 	if(rogue_sneaking || reset) //If sneaking, check if they should be revealed
 		var/should_reveal = FALSE
@@ -631,13 +631,13 @@
 
 		if (should_reveal)
 			used_time = round(clamp((50 - (used_time*1.75)), 5, 50),1)
-			if(!wallpressed) // so we can stay partially invisible if wallpressed
-				animate(src, alpha = initial(alpha), time =	used_time) //sneak skill makes you reveal slower but not as drastic as disappearing speed
-				spawn(used_time) regenerate_icons()
-			else
-				if(src.alpha != 255)
-					animate(src, alpha = 255, time = used_time)
+			var/reveal_alpha = wallpressed ? 255 : initial(alpha)
 			rogue_sneaking = FALSE
+			if(alpha != reveal_alpha)
+				animate(src, alpha = reveal_alpha, time = used_time) //sneak skill makes you reveal slower but not as drastic as disappearing speed
+				spawn(used_time) finish_sneak_reveal(reveal_alpha)
+			else if(!wallpressed)
+				spawn(used_time) regenerate_icons()
 			SEND_SIGNAL(src, COMSIG_MOB_BREAK_SNEAK)
 			return
 
@@ -661,6 +661,16 @@
 				rogue_sneaking = TRUE
 	return
 
+/// Runs once a sneak reveal fade has finished. Sends the final alpha again so the client can't stay stuck partway.
+/// An appearance change during the fade (e.g. add_filter() from Matthios' Equalize on the same tick as the cast's reveal)
+/// can freeze the client's fade partway, while the server var already reads the target value.
+/// Then every alpha != X guard in update_sneak_invis() passes and the mob stays translucent forever.
+/mob/living/proc/finish_sneak_reveal(target_alpha)
+	if(QDELETED(src) || rogue_sneaking || alpha != target_alpha)
+		return // re-sneaked or something else took over alpha in the meantime; don't clobber it
+	animate(src, alpha = target_alpha, time = 0, flags = ANIMATION_END_NOW)
+	regenerate_icons() // worn/held overlays copy the mob's alpha when built, so rebuild them at full alpha
+
 /mob/living/proc/get_lying_alpha()
 	var/skill_level = src.get_skill_level(/datum/skill/misc/sneaking)
 
@@ -676,6 +686,7 @@
 
 ///Checked whenever a mob tries to change their movement intent
 /mob/proc/toggle_rogmove_intent(intent, silent = FALSE)
+	var/was_sneaking = (m_intent == MOVE_INTENT_SNEAK)
 
 	// If we've been caught as a thief (this is incredibly detached from /mob/ this should be moved)
 	// We don't get to sneak OR sprint.
@@ -683,6 +694,8 @@
 		var/mob/living/L = src
 		if(L.has_status_effect(/datum/status_effect/debuff/thiefalert) && m_intent != MOVE_INTENT_WALK)
 			m_intent = MOVE_INTENT_WALK
+			if(was_sneaking)
+				update_sneak_invis()
 			if(hud_used?.static_inventory) //Update UI
 				for(var/atom/movable/screen/rogmove/selector in hud_used.static_inventory)
 					selector.update_icon()
@@ -738,6 +751,11 @@
 							return
 
 				m_intent = MOVE_INTENT_RUN
+
+	// Leaving sneak must restore alpha right away. The sneak hotkey doesn't call update_sneak_invis() itself (the HUD button does).
+	if(was_sneaking && m_intent != MOVE_INTENT_SNEAK)
+		update_sneak_invis()
+
 	if(hud_used?.static_inventory) //Update UI
 		for(var/atom/movable/screen/rogmove/selector in hud_used.static_inventory)
 			selector.update_icon()
